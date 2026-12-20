@@ -185,7 +185,7 @@ async def chatgpt_image_bar_reply(display_name: str, text: str) -> str:
     """OpenAI (ChatGPT) normal reply inside the image bar, guiding normal chat users."""
     guidance = (
         "இது Image Generation / Edit bar (`image-gen`). Image உருவாக்கவோ edit பண்ணவோ prompt + reference image கொடுங்க. "
-        "சாதாரண AI chat வேணும்னா `ai-chat` சேனலுக்கு போங்க."
+        "சாதாரண AI chat வேணும்னா `#│・ᴀɪ-ᴄʜᴀᴛ` சேனலுக்கு போங்க."
     )
     if not openai_client:
         return f"**{display_name}**, வணக்கம்! {guidance}"
@@ -200,7 +200,7 @@ async def chatgpt_image_bar_reply(display_name: str, text: str) -> str:
                         "நீ MNGPC ECE Discord server-ன் Image Bar ChatGPT assistant. "
                         "பயனர் பெயரைக் குறிப்பிட்டு இயல்பாகவும் சுருக்கமாகவும் தமிழில்/Tanglish-ல் பதில் சொல். "
                         "இது Image Generation bar என்றும், prompt + reference image கொடுத்தால் உருவாக்கலாம் என்றும், "
-                        "normal AI chat-க்கு ai-chat சேனலுக்கு போகலாம் என்றும் தெளிவாகச் சொல்."
+                        "normal AI chat-க்கு #│・ᴀɪ-ᴄʜᴀᴛ சேனலுக்கு போகலாம் என்றும் தெளிவாகச் சொல்."
                     ),
                 },
                 {"role": "user", "content": f"{display_name}: {text}"},
