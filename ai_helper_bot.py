@@ -22,8 +22,10 @@ DISCORD_TOKEN = os.environ["AI_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
-ALLOWED_CATEGORY_NAMES = {"ai helper", "ai-helper"}
-IMAGE_CHANNEL_KEYWORDS = ("image", "img", "edit", "gen", "art")
+ALLOWED_CHANNEL_NAMES = {"│・ᴀɪ-ᴄʜᴀᴛ", "│・ɪᴍᴀɢᴇ-ɢᴇɴ", "│・ᴛᴏᴋᴇɴ-ᴜꜱᴀɢᴇ"}
+CHAT_CHANNEL_NAMES = {"│・ᴀɪ-ᴄʜᴀᴛ"}
+IMAGE_CHANNEL_NAMES = {"│・ɪᴍᴀɢᴇ-ɢᴇɴ"}
+USAGE_CHANNEL_NAMES = {"│・ᴛᴏᴋᴇɴ-ᴜꜱᴀɢᴇ"}
 
 MAX_HISTORY_TURNS = 12
 DAILY_IMAGE_LIMIT_PER_USER = 5
@@ -80,6 +82,8 @@ def load_usage() -> dict:
         data = {"date": today_key(), "users": {}, "totals": {"gemini": 0, "openai": 0}}
     if data.get("date") != today_key():
         data = {"date": today_key(), "users": {}, "totals": {"gemini": 0, "openai": 0}}
+    data.setdefault("users", {})
+    data.setdefault("totals", {"gemini": 0, "openai": 0})
     return data
 
 
@@ -101,15 +105,32 @@ def increment_image_usage(user_id: int, provider: str) -> tuple[int, int]:
     return data["users"][uid], DAILY_IMAGE_LIMIT_PER_USER
 
 
-def is_in_ai_helper_category(channel: discord.abc.GuildChannel) -> bool:
-    if not isinstance(channel, discord.TextChannel) or not channel.category:
-        return False
-    return channel.category.name.strip().lower() in ALLOWED_CATEGORY_NAMES
+def build_usage_report(requester_id: int, requester_name: str) -> str:
+    data = load_usage()
+    totals = data.get("totals", {})
+    gemini_total = int(totals.get("gemini", 0))
+    openai_total = int(totals.get("openai", 0))
+    user_used = int(data.get("users", {}).get(str(requester_id), 0))
+    return (
+        f"📊 **Token / Image Usage ({data.get('date', today_key())} UTC)**\n"
+        f"• **{requester_name}**: **{user_used}/{DAILY_IMAGE_LIMIT_PER_USER}** images today\n"
+        f"• **Gemini total**: **{gemini_total}**\n"
+        f"• **OpenAI total**: **{openai_total}**\n"
+        f"• **Keys configured**: Gemini=`{bool(GEMINI_API_KEY)}`, OpenAI=`{bool(OPENAI_API_KEY)}`"
+    )
 
 
-def is_image_channel(channel: discord.TextChannel) -> bool:
+def get_channel_mode(channel: discord.abc.GuildChannel) -> Optional[str]:
+    if not isinstance(channel, discord.TextChannel):
+        return None
     name = channel.name.strip().lower()
-    return any(k in name for k in IMAGE_CHANNEL_KEYWORDS)
+    if name in CHAT_CHANNEL_NAMES:
+        return "chat"
+    if name in IMAGE_CHANNEL_NAMES:
+        return "image"
+    if name in USAGE_CHANNEL_NAMES:
+        return "usage"
+    return None
 
 
 def wants_reset(content: str) -> bool:
@@ -163,8 +184,8 @@ async def scan_image_intent_with_openai(text: str, has_attachment: bool) -> bool
 async def chatgpt_image_bar_reply(display_name: str, text: str) -> str:
     """OpenAI (ChatGPT) normal reply inside the image bar, guiding normal chat users."""
     guidance = (
-        "இது Image Generation / Edit bar. Image உருவாக்கவோ edit பண்ணவோ prompt + reference image கொடுங்க. "
-        "சாதாரண AI chat வேணும்னா இந்த செக்ஷனுக்கு மேல இருக்கிற Chat AI section-க்கு போங்க."
+        "இது Image Generation / Edit bar (`image-gen`). Image உருவாக்கவோ edit பண்ணவோ prompt + reference image கொடுங்க. "
+        "சாதாரண AI chat வேணும்னா `ai-chat` சேனலுக்கு போங்க."
     )
     if not openai_client:
         return f"**{display_name}**, வணக்கம்! {guidance}"
@@ -179,7 +200,7 @@ async def chatgpt_image_bar_reply(display_name: str, text: str) -> str:
                         "நீ MNGPC ECE Discord server-ன் Image Bar ChatGPT assistant. "
                         "பயனர் பெயரைக் குறிப்பிட்டு இயல்பாகவும் சுருக்கமாகவும் தமிழில்/Tanglish-ல் பதில் சொல். "
                         "இது Image Generation bar என்றும், prompt + reference image கொடுத்தால் உருவாக்கலாம் என்றும், "
-                        "normal AI chat-க்கு மேலே உள்ள chat section-க்கு போகலாம் என்றும் தெளிவாகச் சொல்."
+                        "normal AI chat-க்கு ai-chat சேனலுக்கு போகலாம் என்றும் தெளிவாகச் சொல்."
                     ),
                 },
                 {"role": "user", "content": f"{display_name}: {text}"},
@@ -382,11 +403,9 @@ async def on_ready():
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         return
-    if not isinstance(message.channel, discord.TextChannel):
-        return
 
-    # Strict category lock: AI Helper category-க்கு வெளியில ரிப்ளை பண்ணாது
-    if not is_in_ai_helper_category(message.channel):
+    mode = get_channel_mode(message.channel)
+    if mode is None:
         return
 
     user_id = message.author.id
@@ -394,8 +413,11 @@ async def on_message(message: discord.Message):
     content = message.content.strip()
     attachment_url = message.attachments[0].url if message.attachments else ""
 
-    # Image generation/edit channels inside AI Helper category
-    if is_image_channel(message.channel):
+    if mode == "usage":
+        await message.reply(build_usage_report(user_id, display_name))
+        return
+
+    if mode == "image":
         async with message.channel.typing():
             is_img_request = await scan_image_intent_with_openai(content, bool(attachment_url))
 
@@ -418,7 +440,6 @@ async def on_message(message: discord.Message):
     if not content:
         return
 
-    # Per-user memory reset
     if wants_reset(content):
         user_memories.pop(user_id, None)
         await message.reply(f"**{display_name}**, சரிங்க — முதல் இருந்து புதுசா பேச ஆரம்பிக்கலாம்!")
