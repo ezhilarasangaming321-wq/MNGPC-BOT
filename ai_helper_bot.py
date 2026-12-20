@@ -1,7 +1,9 @@
+import asyncio
 import base64
 import json
 import os
 import re
+import traceback
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from io import BytesIO
@@ -163,13 +165,13 @@ async def download_image_bytes(url: str) -> tuple[bytes, str]:
             return await resp.read(), mime
 
 
-async def run_gemini_image(prompt: str, image_url: Optional[str]) -> tuple[bytes, str]:
+def _sync_gemini_image(prompt: str, ref_bytes: Optional[tuple[bytes, str]]) -> tuple[bytes, str]:
     if not gemini_client:
         raise RuntimeError("GEMINI_API_KEY set ஆகல.")
 
     contents = []
-    if image_url:
-        img_bytes, mime = await download_image_bytes(image_url)
+    if ref_bytes is not None:
+        img_bytes, mime = ref_bytes
         contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
     contents.append(prompt)
 
@@ -188,12 +190,17 @@ async def run_gemini_image(prompt: str, image_url: Optional[str]) -> tuple[bytes
     raise RuntimeError("Gemini image response-ல image data வரல.")
 
 
-async def run_openai_image(prompt: str, image_url: Optional[str]) -> tuple[bytes, str]:
+async def run_gemini_image(prompt: str, image_url: Optional[str]) -> tuple[bytes, str]:
+    ref_bytes = await download_image_bytes(image_url) if image_url else None
+    return await asyncio.to_thread(_sync_gemini_image, prompt, ref_bytes)
+
+
+def _sync_openai_image(prompt: str, ref_bytes: Optional[tuple[bytes, str]]) -> tuple[bytes, str]:
     if not openai_client:
         raise RuntimeError("OPENAI_API_KEY set ஆகல.")
 
-    if image_url:
-        img_bytes, _ = await download_image_bytes(image_url)
+    if ref_bytes is not None:
+        img_bytes, _ = ref_bytes
         bio = BytesIO(img_bytes)
         bio.name = "input.png"
         result = openai_client.images.edit(
@@ -209,8 +216,15 @@ async def run_openai_image(prompt: str, image_url: Optional[str]) -> tuple[bytes
             size="1024x1024",
         )
 
-    b64_data = result.data[0].b64_json
-    return base64.b64decode(b64_data), "output_openai.png"
+    item = result.data[0]
+    if getattr(item, "b64_json", None):
+        return base64.b64decode(item.b64_json), "output_openai.png"
+    raise RuntimeError("OpenAI image response-ல b64_json வரல.")
+
+
+async def run_openai_image(prompt: str, image_url: Optional[str]) -> tuple[bytes, str]:
+    ref_bytes = await download_image_bytes(image_url) if image_url else None
+    return await asyncio.to_thread(_sync_openai_image, prompt, ref_bytes)
 
 
 def make_loading_embed(display_name: str, provider: str, software: str, prompt: str) -> discord.Embed:
@@ -305,10 +319,11 @@ class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
                 ),
                 color=discord.Color.green(),
             )
-            done_embed.set_image(url=f"attachment://{filename}")
 
-            await loading_msg.edit(embed=done_embed, attachments=[file])
+            await loading_msg.edit(embed=done_embed)
+            await interaction.followup.send(file=file)
         except Exception as e:
+            traceback.print_exc()
             err_embed = discord.Embed(
                 title="❌ Image Generation Failed",
                 description=f"**Engine:** `{self.provider.upper()}`\n**Error:** `{e}`",
