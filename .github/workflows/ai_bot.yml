@@ -24,7 +24,7 @@ jobs:
 
       - name: Run AI Helper Bot
         env:
-          DISCORD_BOT_TOKEN: ${{ secrets.AI_BOT_TOKEN }}
+          AI_BOT_TOKEN: ${{ secrets.AI_BOT_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: python ai_helper_bot.py
