@@ -16,17 +16,14 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from openai import OpenAI
 
 load_dotenv()
 
 DISCORD_TOKEN = os.environ["AI_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 CHAT_MODEL = "gemini-3.5-flash-lite"
 GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"
-OPENAI_IMAGE_MODEL = "gpt-image-1"
 
 ALLOWED_CHANNEL_NAMES = {"│・ᴀɪ-ᴄʜᴀᴛ", "│・ɪᴍᴀɢᴇ-ɢᴇɴ", "│・ᴛᴏᴋᴇɴ-ᴜꜱᴀɢᴇ"}
 CHAT_CHANNEL_NAMES = {"│・ᴀɪ-ᴄʜᴀᴛ"}
@@ -75,7 +72,6 @@ IMAGE_TRIGGER_KEYWORDS = (
 )
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-openai_client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 
 user_memories: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY_TURNS * 2))
 
@@ -273,46 +269,6 @@ async def run_gemini_image(prompt: str, image_url: Optional[str]) -> tuple[bytes
     return await asyncio.to_thread(_sync_gemini_image, prompt, ref_bytes)
 
 
-def _sync_openai_image(prompt: str, ref_bytes: Optional[tuple[bytes, str]]) -> tuple[bytes, str]:
-    if not openai_client:
-        raise RuntimeError("OPENAI_API_KEY configure செய்யப்படவில்லை.")
-
-    if ref_bytes is not None:
-        img_bytes, mime = ref_bytes
-        extension = {
-            "image/jpeg": "jpg",
-            "image/png": "png",
-            "image/webp": "webp",
-            "image/gif": "gif",
-        }.get(mime, "png")
-        bio = BytesIO(img_bytes)
-        bio.name = f"reference.{extension}"
-        result = openai_client.images.edit(
-            model=OPENAI_IMAGE_MODEL,
-            image=bio,
-            prompt=prompt,
-            size="1024x1024",
-        )
-    else:
-        result = openai_client.images.generate(
-            model=OPENAI_IMAGE_MODEL,
-            prompt=prompt,
-            size="1024x1024",
-        )
-
-    if not result.data:
-        raise RuntimeError("OpenAI response-ல் image result கிடைக்கவில்லை.")
-    item = result.data[0]
-    if getattr(item, "b64_json", None):
-        return base64.b64decode(item.b64_json), "output_openai.png"
-    raise RuntimeError("OpenAI response-ல் b64_json கிடைக்கவில்லை.")
-
-
-async def run_openai_image(prompt: str, image_url: Optional[str]) -> tuple[bytes, str]:
-    ref_bytes = await download_image_bytes(image_url) if image_url else None
-    return await asyncio.to_thread(_sync_openai_image, prompt, ref_bytes)
-
-
 def make_loading_embed(display_name: str, provider: str, software: str, prompt: str) -> discord.Embed:
     embed = discord.Embed(
         title="🔄 Image is readying...",
@@ -350,186 +306,6 @@ class ImageBarGuideView(discord.ui.View):
         self.add_item(ChatRedirectButton())
 
 
-class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
-    prompt_input = discord.ui.TextInput(
-        label="Prompt / Command",
-        style=discord.TextStyle.paragraph,
-        placeholder="எ.கா: Create a realistic rose flower image",
-        required=True,
-        max_length=800,
-    )
-    software_input = discord.ui.TextInput(
-        label="Style / Software (Optional)",
-        placeholder="Photoshop, Photopea, Realistic, Banner...",
-        required=False,
-        max_length=80,
-    )
-    image_url_input = discord.ui.TextInput(
-        label="Reference Image URL (Optional)",
-        placeholder="Uploaded image URL is pre-filled when available",
-        required=False,
-        max_length=1000,
-    )
-
-    def __init__(
-        self,
-        target_user_id: int,
-        provider: str,
-        default_prompt: str = "",
-        default_url: str = "",
-    ):
-        super().__init__(timeout=300)
-        self.target_user_id = target_user_id
-        self.provider = provider
-        if default_prompt:
-            self.prompt_input.default = default_prompt[:800]
-        if default_url:
-            self.image_url_input.default = default_url[:1000]
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if interaction.user.id != self.target_user_id:
-            await interaction.response.send_message("இது உங்க session இல்லை.", ephemeral=True)
-            return
-
-        used = get_user_image_usage(interaction.user.id)
-        limit = DAILY_IMAGE_LIMIT_PER_USER
-        if used >= limit:
-            await interaction.response.send_message(
-                f"**{interaction.user.display_name}**, இன்றைக்கான image limit முடிந்துவிட்டது "
-                f"(**{used}/{limit}**).",
-                ephemeral=True,
-            )
-            return
-
-        prompt_text = self.prompt_input.value.strip()
-        if not prompt_text:
-            await interaction.response.send_message("Prompt காலியாக இருக்கக்கூடாது.", ephemeral=True)
-            return
-
-        software = (self.software_input.value or "").strip() or "General"
-        image_url = (self.image_url_input.value or "").strip() or None
-        if image_url and not re.match(r"^https?://", image_url, re.I):
-            await interaction.response.send_message(
-                "Reference image URL `http://` அல்லது `https://`-ல் தொடங்க வேண்டும்.",
-                ephemeral=True,
-            )
-            return
-
-        final_prompt = f"[{software} workflow] {prompt_text}"
-        loading_embed = make_loading_embed(
-            interaction.user.display_name, self.provider, software, prompt_text
-        )
-
-        # Acknowledge immediately so the interaction does not expire while APIs run.
-        await interaction.response.send_message(embed=loading_embed)
-        loading_msg = await interaction.original_response()
-
-        try:
-            if self.provider == "gemini":
-                img_bytes, filename = await run_gemini_image(final_prompt, image_url)
-            elif self.provider == "openai":
-                img_bytes, filename = await run_openai_image(final_prompt, image_url)
-            else:
-                raise ValueError("Unknown image provider selected.")
-
-            if not img_bytes:
-                raise RuntimeError("Image API returned an empty image.")
-
-            output_file = discord.File(BytesIO(img_bytes), filename=filename)
-            output_content = (
-                f"🖼️ **{interaction.user.display_name}** "
-                f"(`{self.provider.upper()}`)"
-            )
-            try:
-                if interaction.channel is None:
-                    raise RuntimeError("இந்த interaction-க்கு channel கிடைக்கவில்லை.")
-                await interaction.channel.send(content=output_content, file=output_file)
-            except Exception:
-                # If channel send failed, try the interaction follow-up once.
-                if not output_file.fp or output_file.fp.closed:
-                    output_file = discord.File(BytesIO(img_bytes), filename=filename)
-                await interaction.followup.send(content=output_content, file=output_file)
-
-            new_used, limit = increment_image_usage(interaction.user.id, self.provider)
-            done_embed = discord.Embed(
-                title="✅ Image Ready!",
-                description=(
-                    f"**User:** {interaction.user.display_name}\n"
-                    f"**Engine:** `{self.provider.upper()}`\n"
-                    f"**Usage Today:** `{new_used}/{limit}`"
-                ),
-                color=discord.Color.green(),
-            )
-            await loading_msg.edit(embed=done_embed)
-
-        except Exception as exc:
-            traceback.print_exc()
-            err_embed = discord.Embed(
-                title="❌ Image Generation Failed",
-                description=(
-                    f"**Engine:** `{self.provider.upper()}`\n"
-                    f"**Error:** `{str(exc)[:1500]}`"
-                ),
-                color=discord.Color.dark_red(),
-            )
-            try:
-                await loading_msg.edit(embed=err_embed)
-            except Exception:
-                traceback.print_exc()
-
-
-class ProviderSelect(discord.ui.Select):
-    def __init__(self, target_user_id: int, default_prompt: str = "", default_url: str = ""):
-        self.target_user_id = target_user_id
-        self.default_prompt = default_prompt
-        self.default_url = default_url
-        options = [
-            discord.SelectOption(
-                label="Gemini API",
-                value="gemini",
-                description="Gemini API key மூலம் image generate / edit",
-                emoji="✨",
-            ),
-            discord.SelectOption(
-                label="OpenAI API",
-                value="openai",
-                description="OpenAI API key மூலம் image generate / edit",
-                emoji="🤖",
-            ),
-        ]
-        super().__init__(
-            placeholder="எந்த engine/API-ல் image generate செய்ய விரும்புகிறீர்கள்?",
-            min_values=1,
-            max_values=1,
-            options=options,
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.target_user_id:
-            await interaction.response.send_message("இது உங்க dropdown இல்லை.", ephemeral=True)
-            return
-        await interaction.response.send_modal(
-            ImageConfigModal(
-                target_user_id=self.target_user_id,
-                provider=self.values[0],
-                default_prompt=self.default_prompt,
-                default_url=self.default_url,
-            )
-        )
-
-
-class ImageWorkflowView(discord.ui.View):
-    def __init__(self, target_user_id: int, default_prompt: str = "", default_url: str = ""):
-        super().__init__(timeout=300)
-        self.add_item(
-            ProviderSelect(
-                target_user_id=target_user_id,
-                default_prompt=default_prompt,
-                default_url=default_url,
-            )
-        )
-
-
 intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
@@ -561,40 +337,101 @@ async def on_message(message: discord.Message):
         used = get_user_image_usage(user_id)
         limit = DAILY_IMAGE_LIMIT_PER_USER
         reference_url = extract_reference_url(message, content)
-        try:
-            if is_image_request(content, bool(reference_url)):
-                if used >= limit:
-                    await message.reply(
-                        f"**{display_name}**, இன்றைக்கான image limit முடிந்துவிட்டது "
-                        f"(**{used}/{limit}**)."
-                    )
-                    return
 
-                detected_prompt = content
-                # Keep a pasted image URL in the reference field, not in the prompt text.
-                if reference_url and not message.attachments:
-                    detected_prompt = detected_prompt.replace(reference_url, "").strip()
-                # Don't force a bare image upload/URL to be used as the prompt itself.
-                if not detected_prompt and reference_url:
-                    detected_prompt = "Edit the provided reference image as requested."
-                await message.reply(
-                    content=(
-                        f"**{display_name}**, எந்த engine மூலம் image ready பண்ண விரும்புறீங்க? "
-                        "கீழே உள்ள dropdown-ல் **Gemini API** அல்லது **OpenAI API** select பண்ணுங்க.\n"
-                        f"📊 Usage: **{used}/{limit}** (today)"
-                    ),
-                    view=ImageWorkflowView(
-                        target_user_id=user_id,
-                        default_prompt=detected_prompt,
-                        default_url=reference_url,
-                    ),
-                )
-            else:
+        try:
+            if not is_image_request(content, bool(reference_url)):
                 welcome_msg = await build_image_bar_welcome(display_name, content)
                 await message.reply(content=welcome_msg, view=ImageBarGuideView())
+                return
+
+            if used >= limit:
+                await message.reply(
+                    f"**{display_name}**, இன்றைக்கான image limit முடிந்துவிட்டது "
+                    f"(**{used}/{limit}**)."
+                )
+                return
+
+            prompt_text = content
+            if reference_url:
+                prompt_text = prompt_text.replace(reference_url, "").strip()
+            if not prompt_text:
+                prompt_text = (
+                    "Edit and enhance the provided reference image while preserving "
+                    "the main subject and its recognizable details."
+                )
+
+            loading_embed = make_loading_embed(
+                display_name, "gemini", "Gemini Image Generation", prompt_text
+            )
+            loading_embed.description += f"\n**Usage Today:** `{used}/{limit}`"
+            loading_message = await message.reply(embed=loading_embed)
+
+            try:
+                image_bytes, filename = await run_gemini_image(
+                    prompt_text, reference_url or None
+                )
+                if not image_bytes:
+                    raise RuntimeError("Gemini API returned an empty image.")
+
+                image_file = discord.File(BytesIO(image_bytes), filename=filename)
+                await message.channel.send(
+                    content=f"🖼️ **{display_name}** (`GEMINI`)",
+                    file=image_file,
+                )
+
+                new_used, limit = increment_image_usage(user_id, "gemini")
+                completed_embed = discord.Embed(
+                    title="✅ Image Ready!",
+                    description=(
+                        f"**User:** {display_name}\n"
+                        "**Engine:** `GEMINI`\n"
+                        f"**Usage Today:** `{new_used}/{limit}`"
+                    ),
+                    color=discord.Color.green(),
+                )
+                await loading_message.edit(embed=completed_embed)
+
+            except Exception as exc:
+                traceback.print_exc()
+                error_text = str(exc)
+                lowered = error_text.casefold()
+
+                if "429" in lowered or "resource_exhausted" in lowered or "quota" in lowered:
+                    friendly_error = (
+                        "Gemini API quota/rate limit முடிந்துவிட்டது. "
+                        "Google AI Studio-ல் billing மற்றும் rate limits சரிபார்க்கவும்."
+                    )
+                elif any(token in lowered for token in (
+                    "api key", "permission_denied", "401", "403"
+                )):
+                    friendly_error = (
+                        "Gemini API key அல்லது project permission பிரச்சினை. "
+                        "GEMINI_API_KEY சரியா இருக்கிறதா என்று சரிபார்க்கவும்."
+                    )
+                else:
+                    friendly_error = f"Image generation தோல்வியடைந்தது: `{error_text[:900]}`"
+
+                failed_embed = discord.Embed(
+                    title="❌ Gemini Image Generation Failed",
+                    description=(
+                        f"**User:** {display_name}\n"
+                        "**Engine:** `GEMINI`\n"
+                        f"**Reason:** {friendly_error}\n"
+                        f"**Usage:** `{used}/{limit}` (not charged)"
+                    ),
+                    color=discord.Color.dark_red(),
+                )
+                await loading_message.edit(embed=failed_embed)
+
         except Exception:
-            print("[IMG-REPLY-ERR] Failed to start image workflow:")
+            print("[IMG-WORKFLOW-ERR] Failed to run Gemini image workflow:")
             traceback.print_exc()
+            try:
+                await message.reply(
+                    "❌ Gemini image workflow-ஐ தொடங்க முடியவில்லை. Bot terminal log-ஐ சரிபார்க்கவும்."
+                )
+            except Exception:
+                traceback.print_exc()
         return
 
     if not content:
