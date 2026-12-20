@@ -22,6 +22,10 @@ DISCORD_TOKEN = os.environ["AI_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
+CHAT_MODEL = "gemini-3.5-flash-lite"
+GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"
+OPENAI_IMAGE_MODEL = "gpt-image-1"
+
 ALLOWED_CHANNEL_NAMES = {"│・ᴀɪ-ᴄʜᴀᴛ", "│・ɪᴍᴀɢᴇ-ɢᴇɴ", "│・ᴛᴏᴋᴇɴ-ᴜꜱᴀɢᴇ"}
 CHAT_CHANNEL_NAMES = {"│・ᴀɪ-ᴄʜᴀᴛ"}
 IMAGE_CHANNEL_NAMES = {"│・ɪᴍᴀɢᴇ-ɢᴇɴ"}
@@ -57,6 +61,8 @@ IMAGE_TRIGGER_KEYWORDS = (
     "bg",
     "remove",
     "upscale",
+    "rose",
+    "flower",
     "படம்",
     "இமேஜ்",
     "மாற்று",
@@ -116,7 +122,7 @@ def build_usage_report(requester_id: int, requester_name: str) -> str:
         f"• **{requester_name}**: **{user_used}/{DAILY_IMAGE_LIMIT_PER_USER}** images today\n"
         f"• **Gemini total**: **{gemini_total}**\n"
         f"• **OpenAI total**: **{openai_total}**\n"
-        f"• **Keys configured**: Gemini=`{bool(GEMINI_API_KEY)}`, OpenAI=`{bool(OPENAI_API_KEY)}`"
+        f"• **Chat model**: `{CHAT_MODEL}`"
     )
 
 
@@ -142,74 +148,11 @@ def has_image_url(text: str) -> bool:
     return bool(re.search(r"https?://\S+\.(?:png|jpe?g|webp|gif)", text, re.I))
 
 
-def classify_image_intent_heuristic(text: str, has_attachment: bool) -> bool:
+def is_image_request(text: str, has_attachment: bool) -> bool:
     if has_attachment or has_image_url(text):
         return True
     low = text.lower()
     return any(k in low for k in IMAGE_TRIGGER_KEYWORDS)
-
-
-async def scan_image_intent_with_openai(text: str, has_attachment: bool) -> bool:
-    """OpenAI API scan: TRUE if the user wants image generation/editing, FALSE for normal chat."""
-    if not openai_client:
-        return classify_image_intent_heuristic(text, has_attachment)
-
-    try:
-        resp = openai_client.responses.create(
-            model="gpt-4.1-mini",
-            input=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Classify if the user message inside an image channel requests generating or editing an image. "
-                        "Reply ONLY with YES or NO."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": f"has_attachment={has_attachment}\nmessage={text}",
-                },
-            ],
-        )
-        verdict = (resp.output_text or "").strip().upper()
-        if verdict.startswith("YES"):
-            return True
-        if verdict.startswith("NO"):
-            return False
-    except Exception:
-        pass
-    return classify_image_intent_heuristic(text, has_attachment)
-
-
-async def chatgpt_image_bar_reply(display_name: str, text: str) -> str:
-    """OpenAI (ChatGPT) normal reply inside the image bar, guiding normal chat users."""
-    guidance = (
-        "இது Image Generation / Edit bar (`image-gen`). Image உருவாக்கவோ edit பண்ணவோ prompt + reference image கொடுங்க. "
-        "சாதாரண AI chat வேணும்னா `#│・ᴀɪ-ᴄʜᴀᴛ` சேனலுக்கு போங்க."
-    )
-    if not openai_client:
-        return f"**{display_name}**, வணக்கம்! {guidance}"
-
-    try:
-        resp = openai_client.responses.create(
-            model="gpt-4.1-mini",
-            input=[
-                {
-                    "role": "system",
-                    "content": (
-                        "நீ MNGPC ECE Discord server-ன் Image Bar ChatGPT assistant. "
-                        "பயனர் பெயரைக் குறிப்பிட்டு இயல்பாகவும் சுருக்கமாகவும் தமிழில்/Tanglish-ல் பதில் சொல். "
-                        "இது Image Generation bar என்றும், prompt + reference image கொடுத்தால் உருவாக்கலாம் என்றும், "
-                        "normal AI chat-க்கு #│・ᴀɪ-ᴄʜᴀᴛ சேனலுக்கு போகலாம் என்றும் தெளிவாகச் சொல்."
-                    ),
-                },
-                {"role": "user", "content": f"{display_name}: {text}"},
-            ],
-        )
-        out = (resp.output_text or "").strip()
-        return out or f"**{display_name}**, வணக்கம்! {guidance}"
-    except Exception:
-        return f"**{display_name}**, வணக்கம்! {guidance}"
 
 
 async def download_image_bytes(url: str) -> tuple[bytes, str]:
@@ -222,7 +165,7 @@ async def download_image_bytes(url: str) -> tuple[bytes, str]:
 
 async def run_gemini_image(prompt: str, image_url: Optional[str]) -> tuple[bytes, str]:
     if not gemini_client:
-        raise RuntimeError("GEMINI_API_KEY GitHub Secret-ல செட் ஆகல.")
+        raise RuntimeError("GEMINI_API_KEY set ஆகல.")
 
     contents = []
     if image_url:
@@ -231,67 +174,92 @@ async def run_gemini_image(prompt: str, image_url: Optional[str]) -> tuple[bytes
     contents.append(prompt)
 
     response = gemini_client.models.generate_content(
-        model="gemini-2.5-flash-image",
+        model=GEMINI_IMAGE_MODEL,
         contents=contents,
         config=types.GenerateContentConfig(response_modalities=["IMAGE", "TEXT"]),
     )
 
     for cand in response.candidates or []:
+        if not cand.content:
+            continue
         for part in cand.content.parts or []:
             if getattr(part, "inline_data", None) and part.inline_data.data:
-                return part.inline_data.data, "edited_gemini.png"
+                return part.inline_data.data, "output_gemini.png"
     raise RuntimeError("Gemini image response-ல image data வரல.")
 
 
 async def run_openai_image(prompt: str, image_url: Optional[str]) -> tuple[bytes, str]:
     if not openai_client:
-        raise RuntimeError("OPENAI_API_KEY GitHub Secret-ல செட் ஆகல.")
+        raise RuntimeError("OPENAI_API_KEY set ஆகல.")
 
     if image_url:
         img_bytes, _ = await download_image_bytes(image_url)
         bio = BytesIO(img_bytes)
         bio.name = "input.png"
         result = openai_client.images.edit(
-            model="gpt-image-1",
+            model=OPENAI_IMAGE_MODEL,
             image=bio,
             prompt=prompt,
             size="1024x1024",
         )
     else:
         result = openai_client.images.generate(
-            model="gpt-image-1",
+            model=OPENAI_IMAGE_MODEL,
             prompt=prompt,
             size="1024x1024",
         )
 
     b64_data = result.data[0].b64_json
-    return base64.b64decode(b64_data), "edited_openai.png"
+    return base64.b64decode(b64_data), "output_openai.png"
 
 
-class ImageConfigModal(discord.ui.Modal, title="Image Edit / Generation Details"):
-    image_url_input = discord.ui.TextInput(
-        label="Reference Image URL (Generate மட்டும்னா blank)",
-        placeholder="https://... அல்லது முன்னாடி அனுப்பின image auto-fill ஆகும்",
-        required=False,
+def make_loading_embed(display_name: str, provider: str, software: str, prompt: str) -> discord.Embed:
+    embed = discord.Embed(
+        title="⏳ Image Generate ஆகிட்டு இருக்கு...",
+        description=(
+            f"**User:** {display_name}\n"
+            f"**Engine:** `{provider.upper()}`\n"
+            f"**Workflow:** `{software}`\n"
+            f"**Prompt:** {prompt[:250]}"
+        ),
+        color=discord.Color.red(),
     )
-    software_input = discord.ui.TextInput(
-        label="Software / Workflow",
-        placeholder="Photoshop, Photopea, Lightroom, Thumbnail, Banner...",
-        required=True,
-        max_length=80,
-    )
+    embed.set_footer(text="Please wait... output இங்க வரும்")
+    return embed
+
+
+class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
     prompt_input = discord.ui.TextInput(
-        label="Prompt",
+        label="Prompt / Command",
         style=discord.TextStyle.paragraph,
-        placeholder="என்ன image / edit வேணும்னு எழுதுங்க...",
+        placeholder="எ.கா: Create a rose flower image in dark aesthetic",
         required=True,
         max_length=800,
     )
+    software_input = discord.ui.TextInput(
+        label="Style / Software (Optional)",
+        placeholder="Photoshop, Photopea, Realistic, Banner...",
+        required=False,
+        max_length=80,
+    )
+    image_url_input = discord.ui.TextInput(
+        label="Reference Image URL (Optional)",
+        placeholder="Edit பண்ணணும்னா மட்டும் URL போடுங்க",
+        required=False,
+    )
 
-    def __init__(self, target_user_id: int, provider: str, default_url: str = ""):
+    def __init__(
+        self,
+        target_user_id: int,
+        provider: str,
+        default_prompt: str = "",
+        default_url: str = "",
+    ):
         super().__init__()
         self.target_user_id = target_user_id
         self.provider = provider
+        if default_prompt:
+            self.prompt_input.default = default_prompt[:800]
         if default_url:
             self.image_url_input.default = default_url
 
@@ -308,63 +276,68 @@ class ImageConfigModal(discord.ui.Modal, title="Image Edit / Generation Details"
             )
             return
 
-        await interaction.response.send_message(
-            f"⏳ **{interaction.user.display_name}**, **{self.provider.upper()}** மூலம் image ரெடி பண்ணிட்டிருக்கோம்...",
+        prompt_text = self.prompt_input.value.strip()
+        software = (self.software_input.value or "General").strip()
+        image_url = (self.image_url_input.value or "").strip() or None
+        final_prompt = f"[{software} workflow] {prompt_text}"
+
+        loading_embed = make_loading_embed(
+            interaction.user.display_name, self.provider, software, prompt_text
         )
+        await interaction.response.send_message(embed=loading_embed)
         loading_msg = await interaction.original_response()
 
-        image_url = self.image_url_input.value.strip() or None
-        software = self.software_input.value.strip()
-        final_prompt = f"[{software} workflow] {self.prompt_input.value.strip()}"
-
         try:
-            async with interaction.channel.typing():
-                if self.provider == "gemini":
-                    img_bytes, filename = await run_gemini_image(final_prompt, image_url)
-                else:
-                    img_bytes, filename = await run_openai_image(final_prompt, image_url)
+            if self.provider == "gemini":
+                img_bytes, filename = await run_gemini_image(final_prompt, image_url)
+            else:
+                img_bytes, filename = await run_openai_image(final_prompt, image_url)
 
             new_used, limit = increment_image_usage(interaction.user.id, self.provider)
             file = discord.File(BytesIO(img_bytes), filename=filename)
 
-            await loading_msg.edit(
-                content=(
-                    f"✅ **{interaction.user.display_name}**, **{software}** style-ல "
-                    f"**{self.provider.upper()}** image ரெடி!\n"
-                    f"📊 Usage: **{new_used}/{limit}** (today)"
-                )
+            done_embed = discord.Embed(
+                title="✅ Image Ready!",
+                description=(
+                    f"**User:** {interaction.user.display_name}\n"
+                    f"**Engine:** `{self.provider.upper()}`\n"
+                    f"**Usage Today:** `{new_used}/{limit}`"
+                ),
+                color=discord.Color.green(),
             )
-            await interaction.channel.send(file=file)
-            await interaction.channel.send(
-                f"💡 **{interaction.user.display_name}**, இன்னொரு image உருவாக்கணும்னா இங்கேயே prompt/image அனுப்பி "
-                f"dropdown-ல AI engine select பண்ணுங்க (slash command தேவையில்லை)."
-            )
+            done_embed.set_image(url=f"attachment://{filename}")
+
+            await loading_msg.edit(embed=done_embed, attachments=[file])
         except Exception as e:
-            await loading_msg.edit(
-                content=f"❌ **{interaction.user.display_name}**, image process பண்ணும்போது error: `{e}`"
+            err_embed = discord.Embed(
+                title="❌ Image Generation Failed",
+                description=f"**Engine:** `{self.provider.upper()}`\n**Error:** `{e}`",
+                color=discord.Color.dark_red(),
             )
+            await loading_msg.edit(embed=err_embed)
 
 
 class ProviderSelect(discord.ui.Select):
-    def __init__(self, target_user_id: int, default_url: str = ""):
+    def __init__(self, target_user_id: int, default_prompt: str = "", default_url: str = ""):
         self.target_user_id = target_user_id
+        self.default_prompt = default_prompt
         self.default_url = default_url
         options = [
             discord.SelectOption(
                 label="Gemini API",
                 value="gemini",
-                description="Google Gemini image edit / generation",
+                description="Gemini engine-ல image generate / edit",
                 emoji="✨",
             ),
             discord.SelectOption(
                 label="OpenAI API",
                 value="openai",
-                description="OpenAI image edit / generation",
+                description="OpenAI (gpt-image-1)-ல image generate / edit",
                 emoji="🤖",
             ),
         ]
         super().__init__(
-            placeholder="எந்த software/AI engine-ல image edit/generate பண்ணணும்?",
+            placeholder="எந்த API-ல image generate பண்ண விரும்புறீங்க?",
             min_values=1,
             max_values=1,
             options=options,
@@ -378,15 +351,22 @@ class ProviderSelect(discord.ui.Select):
             ImageConfigModal(
                 target_user_id=self.target_user_id,
                 provider=self.values[0],
+                default_prompt=self.default_prompt,
                 default_url=self.default_url,
             )
         )
 
 
 class ImageWorkflowView(discord.ui.View):
-    def __init__(self, target_user_id: int, default_url: str = ""):
+    def __init__(self, target_user_id: int, default_prompt: str = "", default_url: str = ""):
         super().__init__(timeout=300)
-        self.add_item(ProviderSelect(target_user_id=target_user_id, default_url=default_url))
+        self.add_item(
+            ProviderSelect(
+                target_user_id=target_user_id,
+                default_prompt=default_prompt,
+                default_url=default_url,
+            )
+        )
 
 
 intents = discord.Intents.default()
@@ -396,7 +376,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 @bot.event
 async def on_ready():
-    print(f"AI Helper Bot online: {bot.user}")
+    print(f"AI Helper Bot online: {bot.user} (chat={CHAT_MODEL})")
 
 
 @bot.event
@@ -418,23 +398,33 @@ async def on_message(message: discord.Message):
         return
 
     if mode == "image":
-        async with message.channel.typing():
-            is_img_request = await scan_image_intent_with_openai(content, bool(attachment_url))
-
-        if is_img_request:
-            used, limit = get_user_image_usage(user_id)
+        used, limit = get_user_image_usage(user_id)
+        if is_image_request(content, bool(attachment_url)):
             await message.reply(
                 content=(
-                    f"**{display_name}**, image edit/generation trigger detected! "
-                    f"கீழே உள்ள dropdown-ல **Gemini API** அல்லது **OpenAI API** select பண்ணி "
-                    f"software & prompt கொடுங்க.\n📊 Usage: **{used}/{limit}** (today)"
+                    f"**{display_name}**, எந்த API-ல image generate பண்ண விரும்புறீங்க? "
+                    f"கீழே உள்ள dropdown-ல **Gemini API** அல்லது **OpenAI API** select பண்ணுங்க.\n"
+                    f"📊 Usage: **{used}/{limit}** (today)"
                 ),
-                view=ImageWorkflowView(target_user_id=user_id, default_url=attachment_url),
+                view=ImageWorkflowView(
+                    target_user_id=user_id,
+                    default_prompt=content,
+                    default_url=attachment_url,
+                ),
             )
         else:
-            async with message.channel.typing():
-                reply = await chatgpt_image_bar_reply(display_name, content or "hi")
-            await message.reply(reply)
+            await message.reply(
+                content=(
+                    f"**{display_name}**, இது **Image Generation** bar (`image-gen`). "
+                    f"Image வேணும்னா prompt/photo அனுப்பி கீழே உள்ள dropdown-ல API select பண்ணுங்க. "
+                    f"சாதாரண chat-க்கு `#│・ᴀɪ-ᴄʜᴀᴛ` போங்க."
+                ),
+                view=ImageWorkflowView(
+                    target_user_id=user_id,
+                    default_prompt=content,
+                    default_url=attachment_url,
+                ),
+            )
         return
 
     if not content:
@@ -460,7 +450,7 @@ async def on_message(message: discord.Message):
     async with message.channel.typing():
         try:
             response = gemini_client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=CHAT_MODEL,
                 contents=contents,
                 config=types.GenerateContentConfig(
                     system_instruction=(
