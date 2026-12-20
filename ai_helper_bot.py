@@ -18,7 +18,7 @@ from openai import OpenAI
 
 load_dotenv()
 
-DISCORD_TOKEN = os.environ["DISCORD_BOT_TOKEN"]
+DISCORD_TOKEN = os.environ["AI_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
