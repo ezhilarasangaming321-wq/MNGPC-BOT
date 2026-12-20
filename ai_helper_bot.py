@@ -157,12 +157,25 @@ def is_image_request(text: str, has_attachment: bool) -> bool:
     return any(k in low for k in IMAGE_TRIGGER_KEYWORDS)
 
 
+def extract_attachment_url(message: discord.Message) -> str:
+    for att in message.attachments or []:
+        ct = (att.content_type or "").lower()
+        if ct.startswith("image/") or re.search(r"\.(?:png|jpe?g|webp|gif)$", att.filename or "", re.I):
+            return att.url
+    return message.attachments[0].url if message.attachments else ""
+
+
 async def download_image_bytes(url: str) -> tuple[bytes, str]:
     async with aiohttp.ClientSession() as session:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
             resp.raise_for_status()
-            mime = resp.headers.get("Content-Type", "image/png").split(";")[0]
-            return await resp.read(), mime
+            mime = resp.headers.get("Content-Type", "image/png").split(";")[0].strip()
+            if not mime.startswith("image/"):
+                mime = "image/png"
+            data = await resp.read()
+            if not data:
+                raise RuntimeError("Uploaded image bytes காலியா இருக்கு.")
+            return data, mime
 
 
 def _sync_gemini_image(prompt: str, ref_bytes: Optional[tuple[bytes, str]]) -> tuple[bytes, str]:
@@ -225,6 +238,13 @@ def _sync_openai_image(prompt: str, ref_bytes: Optional[tuple[bytes, str]]) -> t
 async def run_openai_image(prompt: str, image_url: Optional[str]) -> tuple[bytes, str]:
     ref_bytes = await download_image_bytes(image_url) if image_url else None
     return await asyncio.to_thread(_sync_openai_image, prompt, ref_bytes)
+
+
+async def _send_image_safe(interaction: discord.Interaction, file: discord.File, caption: str) -> None:
+    if interaction.channel is not None:
+        await interaction.channel.send(content=caption, file=file)
+    else:
+        await interaction.followup.send(content=caption, file=file)
 
 
 def make_loading_embed(display_name: str, provider: str, software: str, prompt: str) -> discord.Embed:
@@ -321,7 +341,11 @@ class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
             )
 
             await loading_msg.edit(embed=done_embed)
-            await interaction.followup.send(file=file)
+            await _send_image_safe(
+                interaction,
+                file,
+                f"🖼️ **{interaction.user.display_name}** (`{self.provider.upper()}`)",
+            )
         except Exception as e:
             traceback.print_exc()
             err_embed = discord.Embed(
@@ -329,7 +353,16 @@ class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
                 description=f"**Engine:** `{self.provider.upper()}`\n**Error:** `{e}`",
                 color=discord.Color.dark_red(),
             )
-            await loading_msg.edit(embed=err_embed)
+            try:
+                await loading_msg.edit(embed=err_embed)
+            except Exception:
+                await _send_image_safe(
+                    interaction,
+                    discord.File(BytesIO(b""), filename="error.txt") if False else None,  # no-op guard
+                    f"❌ **{interaction.user.display_name}**, `{self.provider.upper()}` error: `{e}`",
+                ) if False else None
+                if interaction.channel is not None:
+                    await interaction.channel.send(embed=err_embed)
 
 
 class ProviderSelect(discord.ui.Select):
@@ -406,40 +439,45 @@ async def on_message(message: discord.Message):
     user_id = message.author.id
     display_name = message.author.display_name
     content = message.content.strip()
-    attachment_url = message.attachments[0].url if message.attachments else ""
+    attachment_url = extract_attachment_url(message)
 
     if mode == "usage":
         await message.reply(build_usage_report(user_id, display_name))
         return
 
     if mode == "image":
+        print(f"[IMG-DBG] user={user_id} att={len(message.attachments)} url={attachment_url!r} text={content!r}")
         used, limit = get_user_image_usage(user_id)
-        if is_image_request(content, bool(attachment_url)):
-            await message.reply(
-                content=(
-                    f"**{display_name}**, எந்த API-ல image generate பண்ண விரும்புறீங்க? "
-                    f"கீழே உள்ள dropdown-ல **Gemini API** அல்லது **OpenAI API** select பண்ணுங்க.\n"
-                    f"📊 Usage: **{used}/{limit}** (today)"
-                ),
-                view=ImageWorkflowView(
-                    target_user_id=user_id,
-                    default_prompt=content,
-                    default_url=attachment_url,
-                ),
-            )
-        else:
-            await message.reply(
-                content=(
-                    f"**{display_name}**, இது **Image Generation** bar (`image-gen`). "
-                    f"Image வேணும்னா prompt/photo அனுப்பி கீழே உள்ள dropdown-ல API select பண்ணுங்க. "
-                    f"சாதாரண chat-க்கு `#│・ᴀɪ-ᴄʜᴀᴛ` போங்க."
-                ),
-                view=ImageWorkflowView(
-                    target_user_id=user_id,
-                    default_prompt=content,
-                    default_url=attachment_url,
-                ),
-            )
+        try:
+            if is_image_request(content, bool(attachment_url)):
+                await message.reply(
+                    content=(
+                        f"**{display_name}**, எந்த API-ல image generate பண்ண விரும்புறீங்க? "
+                        f"கீழே உள்ள dropdown-ல **Gemini API** அல்லது **OpenAI API** select பண்ணுங்க.\n"
+                        f"📊 Usage: **{used}/{limit}** (today)"
+                    ),
+                    view=ImageWorkflowView(
+                        target_user_id=user_id,
+                        default_prompt=content,
+                        default_url=attachment_url,
+                    ),
+                )
+            else:
+                await message.reply(
+                    content=(
+                        f"**{display_name}**, இது **Image Generation** bar (`image-gen`). "
+                        f"Image வேணும்னா prompt/photo அனுப்பி கீழே உள்ள dropdown-ல API select பண்ணுங்க. "
+                        f"சாதாரண chat-க்கு `#│・ᴀɪ-ᴄʜᴀᴛ` போங்க."
+                    ),
+                    view=ImageWorkflowView(
+                        target_user_id=user_id,
+                        default_prompt=content,
+                        default_url=attachment_url,
+                    ),
+                )
+        except Exception as e:
+            print(f"[IMG-REPLY-ERR] {e}")
+            traceback.print_exc()
         return
 
     if not content:
