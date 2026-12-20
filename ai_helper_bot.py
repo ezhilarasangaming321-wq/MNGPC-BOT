@@ -50,8 +50,11 @@ IMAGE_TRIGGER_KEYWORDS = (
     "image",
     "img",
     "generate",
+    "generating",
     "gen",
     "edit",
+    "editing",
+    "replace",
     "draw",
     "create",
     "poster",
@@ -165,6 +168,36 @@ def extract_attachment_url(message: discord.Message) -> str:
     return message.attachments[0].url if message.attachments else ""
 
 
+async def build_image_bar_welcome(display_name: str, text: str) -> str:
+    fallback = (
+        f"வணக்கம் **{display_name}**! இது **Image Generation** செக்ஷன் (`#│・ɪᴍᴀɢᴇ-ɢᴇɴ`). "
+        f"இங்க உங்களுக்கு image வேணும்னா reference image அல்லது prompt கொடுத்து generate பண்ணலாம். "
+        f"சாதாரணமா/general-ஆ பேசணும்னா **#│・ᴀɪ-ᴄʜᴀᴛ** செக்ஷனுக்கு போய் சாட் பண்ணிக்கோங்க."
+    )
+    if not gemini_client:
+        return fallback
+
+    def _call():
+        return gemini_client.models.generate_content(
+            model=CHAT_MODEL,
+            contents=(
+                f"User name: {display_name}\n"
+                f"User message: {text or 'hi'}\n"
+                "Write a short, friendly Tamil/Tanglish reply welcoming the user by name, "
+                "stating this section is only for image generation/editing (give prompt or image), "
+                "and telling them to go to #│・ᴀɪ-ᴄʜᴀᴛ for normal general chat."
+            ),
+            config=types.GenerateContentConfig(temperature=0.4),
+        )
+
+    try:
+        resp = await asyncio.to_thread(_call)
+        out = (resp.text or "").strip()
+        return out or fallback
+    except Exception:
+        return fallback
+
+
 async def download_image_bytes(url: str) -> tuple[bytes, str]:
     async with aiohttp.ClientSession() as session:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
@@ -240,26 +273,40 @@ async def run_openai_image(prompt: str, image_url: Optional[str]) -> tuple[bytes
     return await asyncio.to_thread(_sync_openai_image, prompt, ref_bytes)
 
 
-async def _send_image_safe(interaction: discord.Interaction, file: discord.File, caption: str) -> None:
-    if interaction.channel is not None:
-        await interaction.channel.send(content=caption, file=file)
-    else:
-        await interaction.followup.send(content=caption, file=file)
-
-
 def make_loading_embed(display_name: str, provider: str, software: str, prompt: str) -> discord.Embed:
     embed = discord.Embed(
-        title="⏳ Image Generate ஆகிட்டு இருக்கு...",
+        title="🔄 Image is readying...",
         description=(
             f"**User:** {display_name}\n"
             f"**Engine:** `{provider.upper()}`\n"
             f"**Workflow:** `{software}`\n"
             f"**Prompt:** {prompt[:250]}"
         ),
-        color=discord.Color.red(),
+        color=discord.Color.orange(),
     )
-    embed.set_footer(text="Please wait... output இங்க வரும்")
+    embed.set_footer(text="Please wait... Image ready ஆனதும் இங்க வரும்")
     return embed
+
+
+class ChatRedirectButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(
+            label="Go to #│・ᴀɪ-ᴄʜᴀᴛ info",
+            style=discord.ButtonStyle.secondary,
+            emoji="💬",
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_message(
+            "நார்மலா பேச **#│・ᴀɪ-ᴄʜᴀᴛ** சேனலுக்கு போங்க. இமேஜ் வேணும்னா prompt/image அனுப்பி dropdown-ல engine select பண்ணுங்க.",
+            ephemeral=True,
+        )
+
+
+class ImageBarGuideView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=180)
+        self.add_item(ChatRedirectButton())
 
 
 class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
@@ -339,13 +386,18 @@ class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
                 ),
                 color=discord.Color.green(),
             )
-
             await loading_msg.edit(embed=done_embed)
-            await _send_image_safe(
-                interaction,
-                file,
-                f"🖼️ **{interaction.user.display_name}** (`{self.provider.upper()}`)",
-            )
+
+            if interaction.channel is not None:
+                await interaction.channel.send(
+                    content=f"🖼️ **{interaction.user.display_name}** (`{self.provider.upper()}`)",
+                    file=file,
+                )
+            else:
+                await interaction.followup.send(
+                    content=f"🖼️ **{interaction.user.display_name}** (`{self.provider.upper()}`)",
+                    file=file,
+                )
         except Exception as e:
             traceback.print_exc()
             err_embed = discord.Embed(
@@ -356,11 +408,6 @@ class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
             try:
                 await loading_msg.edit(embed=err_embed)
             except Exception:
-                await _send_image_safe(
-                    interaction,
-                    discord.File(BytesIO(b""), filename="error.txt") if False else None,  # no-op guard
-                    f"❌ **{interaction.user.display_name}**, `{self.provider.upper()}` error: `{e}`",
-                ) if False else None
                 if interaction.channel is not None:
                     await interaction.channel.send(embed=err_embed)
 
@@ -374,18 +421,18 @@ class ProviderSelect(discord.ui.Select):
             discord.SelectOption(
                 label="Gemini API",
                 value="gemini",
-                description="Gemini engine-ல image generate / edit",
+                description="Gemini API key மூலம் image generate / edit",
                 emoji="✨",
             ),
             discord.SelectOption(
                 label="OpenAI API",
                 value="openai",
-                description="OpenAI (gpt-image-1)-ல image generate / edit",
+                description="OpenAI API key மூலம் image generate / edit",
                 emoji="🤖",
             ),
         ]
         super().__init__(
-            placeholder="எந்த API-ல image generate பண்ண விரும்புறீங்க?",
+            placeholder="எந்த engine/API-ல image generate பண்ண விரும்புறீங்க?",
             min_values=1,
             max_values=1,
             options=options,
@@ -446,15 +493,14 @@ async def on_message(message: discord.Message):
         return
 
     if mode == "image":
-        print(f"[IMG-DBG] user={user_id} att={len(message.attachments)} url={attachment_url!r} text={content!r}")
         used, limit = get_user_image_usage(user_id)
         try:
             if is_image_request(content, bool(attachment_url)):
                 await message.reply(
                     content=(
-                        f"**{display_name}**, எந்த API-ல image generate பண்ண விரும்புறீங்க? "
-                        f"கீழே உள்ள dropdown-ல **Gemini API** அல்லது **OpenAI API** select பண்ணுங்க.\n"
-                        f"📊 Usage: **{used}/{limit}** (today)"
+                        f"**{display_name}**, எந்த engine மூலியமா இந்த image-ஐ ready பண்ண போறீங்க? "
+                        f"கீழே உள்ள dropdown-ல **Gemini API** அல்லது **OpenAI API** select பண்ணி "
+                        f"prompt / image கொடுங்க.\n📊 Usage: **{used}/{limit}** (today)"
                     ),
                     view=ImageWorkflowView(
                         target_user_id=user_id,
@@ -463,18 +509,9 @@ async def on_message(message: discord.Message):
                     ),
                 )
             else:
-                await message.reply(
-                    content=(
-                        f"**{display_name}**, இது **Image Generation** bar (`image-gen`). "
-                        f"Image வேணும்னா prompt/photo அனுப்பி கீழே உள்ள dropdown-ல API select பண்ணுங்க. "
-                        f"சாதாரண chat-க்கு `#│・ᴀɪ-ᴄʜᴀᴛ` போங்க."
-                    ),
-                    view=ImageWorkflowView(
-                        target_user_id=user_id,
-                        default_prompt=content,
-                        default_url=attachment_url,
-                    ),
-                )
+                async with message.channel.typing():
+                    welcome_msg = await build_image_bar_welcome(display_name, content)
+                await message.reply(content=welcome_msg, view=ImageBarGuideView())
         except Exception as e:
             print(f"[IMG-REPLY-ERR] {e}")
             traceback.print_exc()
