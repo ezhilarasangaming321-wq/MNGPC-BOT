@@ -169,51 +169,79 @@ def extract_attachment_url(message: discord.Message) -> str:
 
 
 async def build_image_bar_welcome(display_name: str, text: str) -> str:
-    fallback = (
-        f"வணக்கம் **{display_name}**! இது **Image Generation** செக்ஷன் (`#│・ɪᴍᴀɢᴇ-ɢᴇɴ`). "
-        f"இங்க உங்களுக்கு image வேணும்னா reference image அல்லது prompt கொடுத்து generate பண்ணலாம். "
-        f"சாதாரணமா/general-ஆ பேசணும்னா **#│・ᴀɪ-ᴄʜᴀᴛ** செக்ஷனுக்கு போய் சாட் பண்ணிக்கோங்க."
+    # Keep this deterministic: a greeting must never depend on an external model call.
+    return (
+        f"வணக்கம் **{display_name}**! 👋\n"
+        "இந்த channel **Image Generation / Editing**-க்காக மட்டும்.\n"
+        "படம் உருவாக்க prompt அனுப்புங்க அல்லது edit செய்ய reference image upload பண்ணுங்க.\n"
+        "சாதாரண chat / கேள்விகளுக்கு **#│・ᴀɪ-ᴄʜᴀᴛ** channel-க்கு செல்லுங்கள்."
     )
-    if not gemini_client:
-        return fallback
 
-    def _call():
-        return gemini_client.models.generate_content(
-            model=CHAT_MODEL,
-            contents=(
-                f"User name: {display_name}\n"
-                f"User message: {text or 'hi'}\n"
-                "Write a short, friendly Tamil/Tanglish reply welcoming the user by name, "
-                "stating this section is only for image generation/editing (give prompt or image), "
-                "and telling them to go to #│・ᴀɪ-ᴄʜᴀᴛ for normal general chat."
-            ),
-            config=types.GenerateContentConfig(temperature=0.4),
-        )
 
-    try:
-        resp = await asyncio.to_thread(_call)
-        out = (resp.text or "").strip()
-        return out or fallback
-    except Exception:
-        return fallback
+def extract_urls(text: str) -> list[str]:
+    return re.findall(r"https?://[^\s<>]+", text or "", flags=re.IGNORECASE)
+
+
+def has_image_url(text: str) -> bool:
+    # Include CDN URLs with query strings or no file extension. The downloader
+    # validates Content-Type before sending the bytes to an image API.
+    return bool(extract_urls(text))
+
+
+def is_image_request(text: str, has_attachment: bool) -> bool:
+    if has_attachment or has_image_url(text):
+        return True
+    low = (text or "").casefold()
+    for keyword in IMAGE_TRIGGER_KEYWORDS:
+        if keyword.isascii() and keyword.isalpha():
+            if re.search(rf"(?<![a-z0-9]){re.escape(keyword)}(?![a-z0-9])", low):
+                return True
+        elif keyword in low:
+            return True
+    return False
+
+
+def extract_attachment_url(message: discord.Message) -> str:
+    for att in message.attachments or []:
+        content_type = (att.content_type or "").lower()
+        if content_type.startswith("image/") or re.search(
+            r"\.(?:png|jpe?g|webp|gif|bmp)(?:$|\?)", att.filename or "", re.I
+        ):
+            return att.url
+    return ""
+
+
+def extract_reference_url(message: discord.Message, content: str) -> str:
+    attachment_url = extract_attachment_url(message)
+    if attachment_url:
+        return attachment_url
+    urls = extract_urls(content)
+    return urls[0].rstrip(".,)>]") if urls else ""
 
 
 async def download_image_bytes(url: str) -> tuple[bytes, str]:
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-            resp.raise_for_status()
-            mime = resp.headers.get("Content-Type", "image/png").split(";")[0].strip()
+    timeout = aiohttp.ClientTimeout(total=45, connect=15, sock_read=30)
+    headers = {"User-Agent": "DiscordImageBot/1.0"}
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        async with session.get(url, allow_redirects=True) as response:
+            response.raise_for_status()
+            mime = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             if not mime.startswith("image/"):
-                mime = "image/png"
-            data = await resp.read()
+                raise ValueError(
+                    f"Reference URL image file-ஆ return செய்யவில்லை (Content-Type: {mime or 'unknown'}). "
+                    "Direct image URL அல்லது Discord image attachment பயன்படுத்துங்கள்."
+                )
+            data = await response.read()
             if not data:
-                raise RuntimeError("Uploaded image bytes காலியா இருக்கு.")
+                raise RuntimeError("Reference image bytes காலியாக உள்ளது.")
+            if len(data) > 20 * 1024 * 1024:
+                raise ValueError("Reference image 20 MB-ஐ விட பெரியது.")
             return data, mime
 
 
 def _sync_gemini_image(prompt: str, ref_bytes: Optional[tuple[bytes, str]]) -> tuple[bytes, str]:
     if not gemini_client:
-        raise RuntimeError("GEMINI_API_KEY set ஆகல.")
+        raise RuntimeError("GEMINI_API_KEY configure செய்யப்படவில்லை.")
 
     contents = []
     if ref_bytes is not None:
@@ -227,13 +255,17 @@ def _sync_gemini_image(prompt: str, ref_bytes: Optional[tuple[bytes, str]]) -> t
         config=types.GenerateContentConfig(response_modalities=["IMAGE", "TEXT"]),
     )
 
-    for cand in response.candidates or []:
-        if not cand.content:
+    for candidate in response.candidates or []:
+        if not candidate.content:
             continue
-        for part in cand.content.parts or []:
-            if getattr(part, "inline_data", None) and part.inline_data.data:
-                return part.inline_data.data, "output_gemini.png"
-    raise RuntimeError("Gemini image response-ல image data வரல.")
+        for part in candidate.content.parts or []:
+            inline = getattr(part, "inline_data", None)
+            if inline and inline.data:
+                data = inline.data
+                if isinstance(data, str):
+                    data = base64.b64decode(data)
+                return bytes(data), "output_gemini.png"
+    raise RuntimeError("Gemini response-ல் image data கிடைக்கவில்லை.")
 
 
 async def run_gemini_image(prompt: str, image_url: Optional[str]) -> tuple[bytes, str]:
@@ -243,12 +275,18 @@ async def run_gemini_image(prompt: str, image_url: Optional[str]) -> tuple[bytes
 
 def _sync_openai_image(prompt: str, ref_bytes: Optional[tuple[bytes, str]]) -> tuple[bytes, str]:
     if not openai_client:
-        raise RuntimeError("OPENAI_API_KEY set ஆகல.")
+        raise RuntimeError("OPENAI_API_KEY configure செய்யப்படவில்லை.")
 
     if ref_bytes is not None:
-        img_bytes, _ = ref_bytes
+        img_bytes, mime = ref_bytes
+        extension = {
+            "image/jpeg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+            "image/gif": "gif",
+        }.get(mime, "png")
         bio = BytesIO(img_bytes)
-        bio.name = "input.png"
+        bio.name = f"reference.{extension}"
         result = openai_client.images.edit(
             model=OPENAI_IMAGE_MODEL,
             image=bio,
@@ -262,10 +300,12 @@ def _sync_openai_image(prompt: str, ref_bytes: Optional[tuple[bytes, str]]) -> t
             size="1024x1024",
         )
 
+    if not result.data:
+        raise RuntimeError("OpenAI response-ல் image result கிடைக்கவில்லை.")
     item = result.data[0]
     if getattr(item, "b64_json", None):
         return base64.b64decode(item.b64_json), "output_openai.png"
-    raise RuntimeError("OpenAI image response-ல b64_json வரல.")
+    raise RuntimeError("OpenAI response-ல் b64_json கிடைக்கவில்லை.")
 
 
 async def run_openai_image(prompt: str, image_url: Optional[str]) -> tuple[bytes, str]:
@@ -284,21 +324,22 @@ def make_loading_embed(display_name: str, provider: str, software: str, prompt: 
         ),
         color=discord.Color.orange(),
     )
-    embed.set_footer(text="Please wait... Image ready ஆனதும் இங்க வரும்")
+    embed.set_footer(text="Please wait... Image ready ஆனதும் இங்கே வரும்.")
     return embed
 
 
 class ChatRedirectButton(discord.ui.Button):
     def __init__(self):
         super().__init__(
-            label="Go to #│・ᴀɪ-ᴄʜᴀᴛ info",
+            label="Go to #│・ᴀɪ-ᴄʜᴀᴛ",
             style=discord.ButtonStyle.secondary,
             emoji="💬",
         )
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.send_message(
-            "நார்மலா பேச **#│・ᴀɪ-ᴄʜᴀᴛ** சேனலுக்கு போங்க. இமேஜ் வேணும்னா prompt/image அனுப்பி dropdown-ல engine select பண்ணுங்க.",
+            "நார்மலா பேச **#│・ᴀɪ-ᴄʜᴀᴛ** channel-க்கு போங்க. "
+            "இமேஜ் வேண்டும்னா இங்கே prompt/image அனுப்புங்க.",
             ephemeral=True,
         )
 
@@ -313,7 +354,7 @@ class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
     prompt_input = discord.ui.TextInput(
         label="Prompt / Command",
         style=discord.TextStyle.paragraph,
-        placeholder="எ.கா: Create a rose flower image in dark aesthetic",
+        placeholder="எ.கா: Create a realistic rose flower image",
         required=True,
         max_length=800,
     )
@@ -325,8 +366,9 @@ class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
     )
     image_url_input = discord.ui.TextInput(
         label="Reference Image URL (Optional)",
-        placeholder="Edit பண்ணணும்னா மட்டும் URL போடுங்க",
+        placeholder="Uploaded image URL is pre-filled when available",
         required=False,
+        max_length=1000,
     )
 
     def __init__(
@@ -336,47 +378,79 @@ class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
         default_prompt: str = "",
         default_url: str = "",
     ):
-        super().__init__()
+        super().__init__(timeout=300)
         self.target_user_id = target_user_id
         self.provider = provider
         if default_prompt:
             self.prompt_input.default = default_prompt[:800]
         if default_url:
-            self.image_url_input.default = default_url
+            self.image_url_input.default = default_url[:1000]
 
     async def on_submit(self, interaction: discord.Interaction):
         if interaction.user.id != self.target_user_id:
-            await interaction.response.send_message("இது உங்க session இல்ல.", ephemeral=True)
+            await interaction.response.send_message("இது உங்க session இல்லை.", ephemeral=True)
             return
 
-        used, limit = get_user_image_usage(interaction.user.id)
+        used = get_user_image_usage(interaction.user.id)
+        limit = DAILY_IMAGE_LIMIT_PER_USER
         if used >= limit:
             await interaction.response.send_message(
-                f"**{interaction.user.display_name}**, இன்னைக்கான image limit முடிஞ்சிருச்சு (**{used}/{limit}**).",
+                f"**{interaction.user.display_name}**, இன்றைக்கான image limit முடிந்துவிட்டது "
+                f"(**{used}/{limit}**).",
                 ephemeral=True,
             )
             return
 
         prompt_text = self.prompt_input.value.strip()
-        software = (self.software_input.value or "General").strip()
-        image_url = (self.image_url_input.value or "").strip() or None
-        final_prompt = f"[{software} workflow] {prompt_text}"
+        if not prompt_text:
+            await interaction.response.send_message("Prompt காலியாக இருக்கக்கூடாது.", ephemeral=True)
+            return
 
+        software = (self.software_input.value or "").strip() or "General"
+        image_url = (self.image_url_input.value or "").strip() or None
+        if image_url and not re.match(r"^https?://", image_url, re.I):
+            await interaction.response.send_message(
+                "Reference image URL `http://` அல்லது `https://`-ல் தொடங்க வேண்டும்.",
+                ephemeral=True,
+            )
+            return
+
+        final_prompt = f"[{software} workflow] {prompt_text}"
         loading_embed = make_loading_embed(
             interaction.user.display_name, self.provider, software, prompt_text
         )
+
+        # Acknowledge immediately so the interaction does not expire while APIs run.
         await interaction.response.send_message(embed=loading_embed)
         loading_msg = await interaction.original_response()
 
         try:
             if self.provider == "gemini":
                 img_bytes, filename = await run_gemini_image(final_prompt, image_url)
-            else:
+            elif self.provider == "openai":
                 img_bytes, filename = await run_openai_image(final_prompt, image_url)
+            else:
+                raise ValueError("Unknown image provider selected.")
+
+            if not img_bytes:
+                raise RuntimeError("Image API returned an empty image.")
+
+            output_file = discord.File(BytesIO(img_bytes), filename=filename)
+            output_content = (
+                f"🖼️ **{interaction.user.display_name}** "
+                f"(`{self.provider.upper()}`)"
+            )
+            try:
+                if interaction.channel is None:
+                    raise RuntimeError("இந்த interaction-க்கு channel கிடைக்கவில்லை.")
+                await interaction.channel.send(content=output_content, file=output_file)
+            except Exception:
+                # If channel send failed, try the interaction follow-up once.
+                if not output_file.fp or output_file.fp.closed:
+                    output_file = discord.File(BytesIO(img_bytes), filename=filename)
+                await interaction.followup.send(content=output_content, file=output_file)
 
             new_used, limit = increment_image_usage(interaction.user.id, self.provider)
-            file = discord.File(BytesIO(img_bytes), filename=filename)
-
             done_embed = discord.Embed(
                 title="✅ Image Ready!",
                 description=(
@@ -388,28 +462,20 @@ class ImageConfigModal(discord.ui.Modal, title="Image Generation / Edit"):
             )
             await loading_msg.edit(embed=done_embed)
 
-            if interaction.channel is not None:
-                await interaction.channel.send(
-                    content=f"🖼️ **{interaction.user.display_name}** (`{self.provider.upper()}`)",
-                    file=file,
-                )
-            else:
-                await interaction.followup.send(
-                    content=f"🖼️ **{interaction.user.display_name}** (`{self.provider.upper()}`)",
-                    file=file,
-                )
-        except Exception as e:
+        except Exception as exc:
             traceback.print_exc()
             err_embed = discord.Embed(
                 title="❌ Image Generation Failed",
-                description=f"**Engine:** `{self.provider.upper()}`\n**Error:** `{e}`",
+                description=(
+                    f"**Engine:** `{self.provider.upper()}`\n"
+                    f"**Error:** `{str(exc)[:1500]}`"
+                ),
                 color=discord.Color.dark_red(),
             )
             try:
                 await loading_msg.edit(embed=err_embed)
             except Exception:
-                if interaction.channel is not None:
-                    await interaction.channel.send(embed=err_embed)
+                traceback.print_exc()
 
 
 class ProviderSelect(discord.ui.Select):
@@ -432,7 +498,7 @@ class ProviderSelect(discord.ui.Select):
             ),
         ]
         super().__init__(
-            placeholder="எந்த engine/API-ல image generate பண்ண விரும்புறீங்க?",
+            placeholder="எந்த engine/API-ல் image generate செய்ய விரும்புகிறீர்கள்?",
             min_values=1,
             max_values=1,
             options=options,
@@ -440,7 +506,7 @@ class ProviderSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         if interaction.user.id != self.target_user_id:
-            await interaction.response.send_message("இது உங்க dropdown இல்ல.", ephemeral=True)
+            await interaction.response.send_message("இது உங்க dropdown இல்லை.", ephemeral=True)
             return
         await interaction.response.send_modal(
             ImageConfigModal(
@@ -485,35 +551,49 @@ async def on_message(message: discord.Message):
 
     user_id = message.author.id
     display_name = message.author.display_name
-    content = message.content.strip()
-    attachment_url = extract_attachment_url(message)
+    content = (message.content or "").strip()
 
     if mode == "usage":
         await message.reply(build_usage_report(user_id, display_name))
         return
 
     if mode == "image":
-        used, limit = get_user_image_usage(user_id)
+        used = get_user_image_usage(user_id)
+        limit = DAILY_IMAGE_LIMIT_PER_USER
+        reference_url = extract_reference_url(message, content)
         try:
-            if is_image_request(content, bool(attachment_url)):
+            if is_image_request(content, bool(reference_url)):
+                if used >= limit:
+                    await message.reply(
+                        f"**{display_name}**, இன்றைக்கான image limit முடிந்துவிட்டது "
+                        f"(**{used}/{limit}**)."
+                    )
+                    return
+
+                detected_prompt = content
+                # Keep a pasted image URL in the reference field, not in the prompt text.
+                if reference_url and not message.attachments:
+                    detected_prompt = detected_prompt.replace(reference_url, "").strip()
+                # Don't force a bare image upload/URL to be used as the prompt itself.
+                if not detected_prompt and reference_url:
+                    detected_prompt = "Edit the provided reference image as requested."
                 await message.reply(
                     content=(
-                        f"**{display_name}**, எந்த engine மூலியமா இந்த image-ஐ ready பண்ண போறீங்க? "
-                        f"கீழே உள்ள dropdown-ல **Gemini API** அல்லது **OpenAI API** select பண்ணி "
-                        f"prompt / image கொடுங்க.\n📊 Usage: **{used}/{limit}** (today)"
+                        f"**{display_name}**, எந்த engine மூலம் image ready பண்ண விரும்புறீங்க? "
+                        "கீழே உள்ள dropdown-ல் **Gemini API** அல்லது **OpenAI API** select பண்ணுங்க.\n"
+                        f"📊 Usage: **{used}/{limit}** (today)"
                     ),
                     view=ImageWorkflowView(
                         target_user_id=user_id,
-                        default_prompt=content,
-                        default_url=attachment_url,
+                        default_prompt=detected_prompt,
+                        default_url=reference_url,
                     ),
                 )
             else:
-                async with message.channel.typing():
-                    welcome_msg = await build_image_bar_welcome(display_name, content)
+                welcome_msg = await build_image_bar_welcome(display_name, content)
                 await message.reply(content=welcome_msg, view=ImageBarGuideView())
-        except Exception as e:
-            print(f"[IMG-REPLY-ERR] {e}")
+        except Exception:
+            print("[IMG-REPLY-ERR] Failed to start image workflow:")
             traceback.print_exc()
         return
 
@@ -531,7 +611,6 @@ async def on_message(message: discord.Message):
 
     history = user_memories[user_id]
     history.append({"role": "user", "text": f"{display_name}: {content}"})
-
     contents = [
         types.Content(role=item["role"], parts=[types.Part.from_text(text=item["text"])])
         for item in history
@@ -539,7 +618,8 @@ async def on_message(message: discord.Message):
 
     async with message.channel.typing():
         try:
-            response = gemini_client.models.generate_content(
+            response = await asyncio.to_thread(
+                gemini_client.models.generate_content,
                 model=CHAT_MODEL,
                 contents=contents,
                 config=types.GenerateContentConfig(
@@ -551,11 +631,11 @@ async def on_message(message: discord.Message):
                 ),
             )
             reply_text = (response.text or "பதில் உருவாக்க முடியல.").strip()
-        except Exception as e:
-            reply_text = f"Error: {e}"
+        except Exception as exc:
+            traceback.print_exc()
+            reply_text = f"Error: {exc}"
 
     history.append({"role": "model", "text": reply_text})
-
     final_msg = f"**{display_name}**, {reply_text}"
     for i in range(0, len(final_msg), 1900):
         chunk = final_msg[i : i + 1900]
